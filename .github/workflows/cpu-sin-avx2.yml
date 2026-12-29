@@ -36,3 +36,19 @@ jobs:
           code=0; timeout 60 xvfb-run -a qemu-x86_64 -cpu Nehalem "$a" > "$RUNNER_TEMP/log" 2>&1 || code=$?
           tail -20 "$RUNNER_TEMP/log"; echo "código $code"
           ! grep -qi 'illegal instruction' "$RUNNER_TEMP/log" && [ $code -ne 132 ]
+
+  # Las pruebas de la app, a la vez que se compila.
+  pruebas:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy clang lld
+      - run: scripts/setup.sh linux
+      - run: |
+          export PATH=$HOME/.blood/toolchains/v0.0.21:$PATH RUSTUP_TOOLCHAIN=1.99.1
+          (cd core && blood pkg fetch)
+          cargo test --locked --release --manifest-path app/stretch/Cargo.toml
+          cargo test --locked --manifest-path app/Cargo.toml

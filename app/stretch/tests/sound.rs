@@ -117,3 +117,27 @@ fn every_rate_plays_higher_and_lower() {
         }
     }
 }
+
+#[test]
+fn plain_music_comes_out_to_the_sample_and_again_after_a_change() {
+    let sound = play(3.0, chord, |t| if (1.0..1.5).contains(&t) { tune(4, 1.0) } else { tune(0, 1.0) });
+    // The sound is held back by the limiter's look ahead.
+    let off = |i: usize| (f64::from(sound[i][0]) - chord((i as f64) / RATE)).abs();
+    assert!((100..40_000).all(|i| off(i) < 1e-4), "changed before the change");
+    // Changing the pitch may move the rest by a few samples, not more, and nothing of the change stays.
+    let tail = &sound[90_000..130_000];
+    let moved = (-64i32..=64).map(|by| tail.iter().enumerate().map(|(i, f)| (f64::from(f[0]) - chord(f64::from(90_000 + i as i32 + by) / RATE)).abs()).fold(0.0, f64::max)).fold(9.0, f64::min);
+    assert!(moved < 1e-3, "{moved} is left of the change");
+}
+
+#[test]
+fn going_to_and_from_plain_music_is_smooth() {
+    // Back and forth, also before a blend is over.
+    for every in [0.01, 0.05, 0.3] {
+        for other in [tune(5, 1.0), tune(-5, 1.0), tune(0, 1.03), tune(0, 2.0), tune(0, 0.5)] {
+            let sound = play(3.0, |t| 0.5 * (TAU * 220.0 * t).sin(), |t| if (t / every) as u64 % 2 == 0 { tune(0, 1.0) } else { other });
+            let step = sound.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+            assert!(step < 0.04, "a click of {step} with {other:?} every {every}");
+        }
+    }
+}

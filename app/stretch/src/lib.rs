@@ -28,6 +28,8 @@ const LONGEST: usize = BANDS[0].0;
 const AHEAD: usize = LONGEST / 2 / TICK;
 /// How far a frequency range fades into the next, in Hz.
 const FADE: f32 = 150.0;
+/// Samples in which the music as it was made fades into the changed one, or back. About 23 ms.
+const BLEND: usize = 1024;
 /// Which band the envelope is taken from.
 const VOICE: usize = 1;
 
@@ -39,14 +41,28 @@ pub struct Tune {
     pub speed: f64,
 }
 
+impl Tune {
+    /// Nothing to change.
+    fn is_plain(self) -> bool { self.pitch == 1.0 && self.speed == 1.0 }
+}
+
 pub struct Stretch {
     rate: f32,
     /// How many times more samples there are than at a usual rate: 1, 2 or 4.
     by: usize,
     bands: Vec<Band>,
     voice: Voice,
-    /// Where in the music the next frames are centred, in samples.
+    /// Where in the music the next frames are centred, in samples. While only plain music is heard there are no frames, and
+    /// this is where the sound is.
     at: f64,
+    /// How much of the sound is the music as it was made, which costs next to nothing. 1 is all of it.
+    plain: f32,
+    /// Where that is in the music during a blend.
+    beside: f64,
+    /// Nothing was heard since the last jump, so there is nothing to blend with.
+    begins: bool,
+    music: Vec<Frame>,
+    changed: Vec<Frame>,
     /// The same for the frames before, oldest first. The first one's middle is where the sound is.
     path: VecDeque<f64>,
     ticks: usize,
@@ -60,7 +76,7 @@ impl Stretch {
     pub fn new(rate: f32) -> Stretch {
         let by = (rate as usize / 44100).max(1).next_power_of_two();
         let bands = BANDS.iter().map(|&(n, low, high)| Band::new(n * by, low, high, rate)).collect();
-        Stretch { rate, by, bands, voice: Voice::new(BANDS[VOICE].0 * by, rate), at: 0.0, path: VecDeque::new(), ticks: 0, sum: VecDeque::new(), reader: Reader::default(), limit: Limit::default() }
+        Stretch { rate, by, bands, voice: Voice::new(BANDS[VOICE].0 * by, rate), at: 0.0, plain: 0.0, beside: 0.0, begins: true, music: vec![], changed: vec![], path: VecDeque::new(), ticks: 0, sum: VecDeque::new(), reader: Reader::default(), limit: Limit::default() }
     }
 
     pub fn rate(&self) -> f32 { self.rate }
@@ -68,11 +84,17 @@ impl Stretch {
     /// Starts over at sample `at` of the music.
     pub fn seek(&mut self, at: f64) {
         self.at = at;
+        self.begins = true;
+        self.limit = Limit::default();
+        self.forget();
+    }
+
+    /// Drops all frames.
+    fn forget(&mut self) {
         self.ticks = 0;
         self.path.clear();
         self.sum.clear();
         self.reader = Reader::default();
-        self.limit = Limit::default();
         for b in &mut self.bands { b.fresh = true }
     }
 
@@ -80,7 +102,11 @@ impl Stretch {
     pub fn longest(&self) -> usize { LONGEST * self.by }
 
     /// Everything from here on may still be read or heard.
-    pub fn back(&self) -> f64 { self.path.front().map_or(self.at, |at| at.min(self.at)).min(self.at - (self.longest() * 3 / 4) as f64) }
+    pub fn back(&self) -> f64 {
+        // The first frames after plain music begin half a frame before the sound.
+        if self.path.is_empty() { return self.at - (self.longest() * 5 / 4) as f64 }
+        self.path.front().map_or(self.at, |at| at.min(self.at)).min(self.at - (self.longest() * 3 / 4) as f64)
+    }
 
     /// Nothing from here on was read yet.
     pub fn front(&self) -> f64 { self.at + (self.longest() / 2) as f64 }
@@ -88,6 +114,7 @@ impl Stretch {
     /// The music that is read from now on is the same, `by` samples further along.
     pub fn renumber(&mut self, by: f64) {
         self.at += by;
+        self.beside += by;
         for at in &mut self.path { *at += by }
     }
 
@@ -95,6 +122,19 @@ impl Stretch {
     /// Returns where in the music the new sound ends.
     pub fn next(&mut self, tune: Tune, read: &mut dyn FnMut(i64, &mut [Frame]), out: &mut Vec<Frame>) -> f64 {
         let tick = TICK * self.by;
+        let goal = if tune.is_plain() { 1.0 } else { 0.0 };
+        if std::mem::take(&mut self.begins) { self.plain = goal }
+        if self.path.is_empty() && self.plain == 1.0 {
+            if tune.is_plain() {
+                self.music.resize(tick, [0.0; 2]);
+                read(self.at.round() as i64, &mut self.music);
+                self.at += tick as f64;
+                let limit = &mut self.limit;
+                out.extend(self.music.iter().filter_map(|frame| limit.pass(*frame)));
+                return self.at;
+            }
+            self.beside = self.at;
+        }
         if self.path.is_empty() {
             // The first sound needs frames from before it.
             self.at -= (AHEAD * tick) as f64 * tune.speed / tune.pitch;
@@ -105,9 +145,32 @@ impl Stretch {
         }
         self.tick(tune, read);
         self.reader.push(self.sum.drain(..tick));
+        self.changed.clear();
+        let changed = &mut self.changed;
+        self.reader.read(tune.pitch, |frame| changed.push(frame));
+        if self.plain != goal { self.blend(goal, read) }
         let limit = &mut self.limit;
-        self.reader.read(tune.pitch, |frame| out.extend(limit.pass(frame)));
+        out.extend(self.changed.iter().filter_map(|frame| limit.pass(*frame)));
+        if self.plain == 1.0 {
+            self.forget();
+            self.at = self.beside;
+            return self.at;
+        }
         self.path[0]
+    }
+
+    /// Mixes plain music into `changed`, each moment a bit more or a bit less.
+    fn blend(&mut self, goal: f32, read: &mut dyn FnMut(i64, &mut [Frame])) {
+        let len = self.changed.len();
+        if self.plain == 0.0 { self.beside = self.path[0] - len as f64 }
+        self.music.resize(len, [0.0; 2]);
+        read(self.beside.round() as i64, &mut self.music);
+        self.beside += len as f64;
+        let step = 1.0 / (BLEND * self.by) as f32;
+        for (to, plain) in self.changed.iter_mut().zip(&self.music) {
+            self.plain += (goal - self.plain).clamp(-step, step);
+            for c in 0..2 { to[c] += (plain[c] - to[c]) * self.plain }
+        }
     }
 
     /// Adds the frames that are due. No later one touches the first tick of `sum`.
