@@ -1,0 +1,38 @@
+# Compila acomusic para Linux x86-64 sin AVX2 (nivel x86-64-v2, por ejemplo Celeron N4500).
+name: cpu-sin-avx2
+on:
+  push:
+    branches: [cpu-sin-avx2]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BLOOD_CPU: x86-64-v2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy clang lld llvm qemu-user xvfb mesa-vulkan-drivers
+      - run: scripts/setup.sh linux
+      - run: scripts/release.sh linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acomusic-sin-avx2
+          path: dist/acomusic-*
+          if-no-files-found: error
+          compression-level: 0
+      - name: Nivel de procesador que pide
+        run: |
+          mkdir "$RUNNER_TEMP/a" && tar -xzf dist/acomusic-*.tar.gz -C "$RUNNER_TEMP/a" --strip-components=1
+          a="$RUNNER_TEMP/a/bin/acomusic"
+          readelf -n "$a" | grep -i 'x86' || echo 'sin marca de nivel'
+          echo "instrucciones con registros ymm: $(objdump -d --no-show-raw-insn "$a" | grep -c '%ymm' || true)"
+      - name: Arranca en un procesador emulado sin AVX2
+        run: |
+          a="$RUNNER_TEMP/a/bin/acomusic"
+          code=0; timeout 60 xvfb-run -a qemu-x86_64 -cpu Nehalem "$a" > "$RUNNER_TEMP/log" 2>&1 || code=$?
+          tail -20 "$RUNNER_TEMP/log"; echo "código $code"
+          ! grep -qi 'illegal instruction' "$RUNNER_TEMP/log" && [ $code -ne 132 ]
